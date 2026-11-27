@@ -1120,6 +1120,182 @@ func Test_Cache_RangeBackwards(t *testing.T) {
 	})
 }
 
+func Test_Cache_Range_DeletesInCallback(t *testing.T) {
+	type tc struct {
+		name      string
+		backwards bool
+		expected  []string
+	}
+
+	testCases := []tc{
+		{name: "Range", backwards: false, expected: []string{"5", "4", "3", "2", "1"}},
+		{name: "RangeBackwards", backwards: true, expected: []string{"1", "2", "3", "4", "5"}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name+" deletes the current item", func(t *testing.T) {
+			c := prepCache(0, DefaultTTL, "1", "2", "3", "4", "5")
+			var seen []string
+
+			assert.NotPanics(t, func() {
+				if testCase.backwards {
+					c.RangeBackwards(func(item *Item[string, string]) bool {
+						seen = append(seen, item.Key())
+						c.Delete(item.Key())
+						return true
+					})
+				} else {
+					c.Range(func(item *Item[string, string]) bool {
+						seen = append(seen, item.Key())
+						c.Delete(item.Key())
+						return true
+					})
+				}
+			})
+
+			assert.Equal(t, testCase.expected, seen)
+			assert.Equal(t, 0, c.Len())
+		})
+
+		t.Run(testCase.name+" deletes every item at once", func(t *testing.T) {
+			c := prepCache(0, DefaultTTL, "1", "2", "3", "4", "5")
+			var seen []string
+
+			assert.NotPanics(t, func() {
+				if testCase.backwards {
+					c.RangeBackwards(func(item *Item[string, string]) bool {
+						seen = append(seen, item.Key())
+						c.DeleteAll()
+						return true
+					})
+				} else {
+					c.Range(func(item *Item[string, string]) bool {
+						seen = append(seen, item.Key())
+						c.DeleteAll()
+						return true
+					})
+				}
+			})
+
+			assert.Equal(t, []string{testCase.expected[0]}, seen)
+			assert.Equal(t, 0, c.Len())
+		})
+
+		t.Run(testCase.name+" skips items deleted before their turn", func(t *testing.T) {
+			c := prepCache(0, DefaultTTL, "1", "2", "3", "4", "5")
+			var seen []string
+
+			if testCase.backwards {
+				c.RangeBackwards(func(item *Item[string, string]) bool {
+					seen = append(seen, item.Key())
+					// delete an item that has not been visited yet
+					c.Delete(testCase.expected[len(testCase.expected)-1])
+					return true
+				})
+			} else {
+				c.Range(func(item *Item[string, string]) bool {
+					seen = append(seen, item.Key())
+					// delete an item that has not been visited yet
+					c.Delete(testCase.expected[len(testCase.expected)-1])
+					return true
+				})
+			}
+
+			withoutLast := testCase.expected[:len(testCase.expected)-1]
+			assert.Equal(t, withoutLast, seen)
+		})
+
+		t.Run(testCase.name+" does not revisit a deleted and re-added key", func(t *testing.T) {
+			c := prepCache(0, DefaultTTL, "1", "2", "3", "4", "5")
+			first := testCase.expected[0]
+			var seen []string
+
+			if testCase.backwards {
+				c.RangeBackwards(func(item *Item[string, string]) bool {
+					seen = append(seen, item.Key())
+					c.Delete(first)
+					c.Set(first, "new value", time.Minute)
+					return true
+				})
+			} else {
+				c.Range(func(item *Item[string, string]) bool {
+					seen = append(seen, item.Key())
+					c.Delete(first)
+					c.Set(first, "new value", time.Minute)
+					return true
+				})
+			}
+
+			assert.Equal(t, testCase.expected, seen)
+			value, ok := c.Get(first).Value(), c.Has(first)
+			assert.True(t, ok)
+			assert.Equal(t, "new value", value)
+		})
+
+		t.Run(testCase.name+" ignores keys inserted after the snapshot", func(t *testing.T) {
+			c := prepCache(0, DefaultTTL, "1", "2", "3", "4", "5")
+			var seen []string
+
+			if testCase.backwards {
+				c.RangeBackwards(func(item *Item[string, string]) bool {
+					seen = append(seen, item.Key())
+					c.Set("6", "6", time.Minute)
+					return true
+				})
+			} else {
+				c.Range(func(item *Item[string, string]) bool {
+					seen = append(seen, item.Key())
+					c.Set("6", "6", time.Minute)
+					return true
+				})
+			}
+
+			assert.Equal(t, testCase.expected, seen)
+			assert.NotContains(t, seen, "6")
+		})
+	}
+}
+
+func Test_Cache_Range_ConcurrentMutations(t *testing.T) {
+	c := prepCache(0, DefaultTTL)
+	addTTLCacheItems(c, time.Minute, "1", "2", "3", "4", "5")
+
+	var wg sync.WaitGroup
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				key := fmt.Sprintf("%d-%d", id, j)
+				c.Set(key, "v", time.Millisecond)
+				c.Delete(key)
+			}
+		}(i)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			c.Range(func(item *Item[string, string]) bool {
+				if item.Key() == "3" {
+					c.Delete(item.Key())
+					c.Set("3", "v", time.Minute)
+				}
+				return true
+			})
+			c.RangeBackwards(func(item *Item[string, string]) bool {
+				return true
+			})
+		}
+	}()
+
+	assert.NotPanics(t, func() {
+		wg.Wait()
+	})
+}
+
 func Test_Cache_Metrics(t *testing.T) {
 	cache := Cache[string, string]{
 		metrics: Metrics{Evictions: 10},

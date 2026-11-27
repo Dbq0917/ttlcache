@@ -597,52 +597,72 @@ func (c *Cache[K, V]) Items() map[K]*Item[K, V] {
 	return items
 }
 
+// snapshotItems takes a snapshot of the currently stored items while
+// holding the items' read lock. The snapshot preserves the LRU order,
+// or the reverse of it when backwards is set to true.
+// Because the items are copied into a new slice before the lock is
+// released, later mutations (including deletions performed from within
+// a Range callback) do not affect the ongoing iteration.
+func (c *Cache[K, V]) snapshotItems(backwards bool) []*Item[K, V] {
+	c.items.mu.RLock()
+	defer c.items.mu.RUnlock()
+
+	items := make([]*Item[K, V], 0, c.items.lru.Len())
+
+	if backwards {
+		for elem := c.items.lru.Back(); elem != nil; elem = elem.Prev() {
+			items = append(items, elem.Value.(*Item[K, V]))
+		}
+	} else {
+		for elem := c.items.lru.Front(); elem != nil; elem = elem.Next() {
+			items = append(items, elem.Value.(*Item[K, V]))
+		}
+	}
+
+	return items
+}
+
 // Range calls fn for each unexpired item in the cache. If fn returns false,
 // Range stops the iteration.
+//
+// The iteration operates on a snapshot of the cache contents taken at the
+// time of the call: keys inserted afterwards are not visited, and keys
+// deleted (including through fn itself) are skipped and never visited more
+// than once. fn is executed without holding the cache lock, so it may
+// safely call any Cache method, including Delete and DeleteAll.
 func (c *Cache[K, V]) Range(fn func(item *Item[K, V]) bool) {
-	c.items.mu.RLock()
-
-	// Check if cache is empty
-	if c.items.lru.Len() == 0 {
-		c.items.mu.RUnlock()
-		return
-	}
-
-	for item := c.items.lru.Front(); c.items.lru.Len() != 0 && item != c.items.lru.Back().Next(); item = item.Next() {
-		i := item.Value.(*Item[K, V])
-		expired := i.isExpiredUnsafe()
-		c.items.mu.RUnlock() // unlock mutex so fn func can access it (if it needs to)
-		if !expired && !fn(i) {
-			return
-		}
-		c.items.mu.RLock()
-	}
-
-	c.items.mu.RUnlock()
+	c.rangeItems(fn, false)
 }
 
 // RangeBackwards calls fn for each unexpired item in the cache in reverse order.
 // If fn returns false, RangeBackwards stops the iteration.
+//
+// As with Range, the iteration uses a snapshot taken at the time of the
+// call and fn is executed without holding the cache lock.
 func (c *Cache[K, V]) RangeBackwards(fn func(item *Item[K, V]) bool) {
-	c.items.mu.RLock()
+	c.rangeItems(fn, true)
+}
 
-	// Check if cache is empty
-	if c.items.lru.Len() == 0 {
+// rangeItems iterates over a snapshot of the cached items. For each
+// snapshot item, the cache is re-checked under a read lock so that items
+// removed before their turn are skipped without ever invoking fn twice.
+func (c *Cache[K, V]) rangeItems(fn func(item *Item[K, V]) bool, backwards bool) {
+	for _, snapshotItem := range c.snapshotItems(backwards) {
+		c.items.mu.RLock()
+		// Only visit the item when it is still the exact instance stored
+		// under its key. A deleted item, or a deleted and re-added key that
+		// points to a different instance, must not be visited again.
+		current, ok := c.items.values[snapshotItem.key]
+		if !ok || current.Value.(*Item[K, V]) != snapshotItem || snapshotItem.isExpiredUnsafe() {
+			c.items.mu.RUnlock()
+			continue
+		}
 		c.items.mu.RUnlock()
-		return
-	}
 
-	for item := c.items.lru.Back(); c.items.lru.Len() != 0 && item != c.items.lru.Front().Prev(); item = item.Prev() {
-		i := item.Value.(*Item[K, V])
-		expired := i.isExpiredUnsafe()
-		c.items.mu.RUnlock() // unlock mutex so fn func can access it (if it needs to)
-		if !expired && !fn(i) {
+		if !fn(snapshotItem) {
 			return
 		}
-		c.items.mu.RLock()
 	}
-
-	c.items.mu.RUnlock()
 }
 
 // Metrics returns the metrics of the cache.
